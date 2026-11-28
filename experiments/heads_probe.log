@@ -1,0 +1,14 @@
+2026-11-10 01:18:22,933 [INFO] Trial 0: val_metric=0.06159346721691117
+2026-11-10 01:18:22,933 [INFO] New best model found at trial 0 with val_metric=0.0616
+2026-11-10 01:18:46,527 [INFO] Trial 1: val_metric=0.030624818413795607
+2026-11-10 01:19:10,160 [INFO] Trial 2: val_metric=0.0702759745734638
+2026-11-10 01:19:10,161 [INFO] New best model found at trial 2 with val_metric=0.0703
+2026-11-10 01:19:33,863 [INFO] Trial 3: val_metric=0.06861955869314706
+2026-11-10 01:19:57,455 [INFO] Trial 4: val_metric=0.054831646191053185
+2026-11-10 01:20:20,993 [INFO] Trial 5: val_metric=0.05690605872872545
+2026-11-10 01:20:44,522 [INFO] Trial 6: val_metric=0.06735101838073043
+2026-11-10 01:21:08,432 [INFO] Trial 7: val_metric=0.06282359698123197
+2026-11-10 01:21:32,040 [INFO] Trial 8: val_metric=0.06540112191635528
+2026-11-10 01:21:55,775 [INFO] Trial 9: val_metric=0.06874435958579528
+2026-11-10 01:21:55,775 [INFO] Saved best model weights to ./checkpoints/best_score_predictor_v1.pt
+2026-11-10 01:21:55,775 [INFO] Saved best feature indices to ./checkpoints/best_feature_indices_v1.json
