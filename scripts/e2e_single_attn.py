@@ -10,8 +10,9 @@ import torch.nn as nn
 from torch.optim import Adam
 from sklearn.metrics import accuracy_score
 
-EN_COLA_DATA = "/workspace/tda_uncertainty/data/cola/en_cola"
-INDICES_PATH = "./checkpoints/best_feature_indices.json"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root
+EN_COLA_DATA = os.path.join(ROOT, "en_cola")
+INDICES_PATH = os.path.join(ROOT, "checkpoints", "best_feature_indices.json")
 
 def set_seed(seed: int):
     """Ensure complete reproducibility across all libraries."""

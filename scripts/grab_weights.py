@@ -88,8 +88,8 @@ if __name__ == "__main__":
     parser.add_argument("--heads", type=int, nargs="+", default=[11], help="List of head indices to extract")
     parser.add_argument("--batch_size", type=int, default=32, help="Batch size for extraction")
     parser.add_argument("--max_len", type=int, default=128, help="Maximum token sequence length")
-    parser.add_argument("--model_name", type=str, default="/workspace/tda_uncertainty/data/cola/en_cola/texts/in_domain_train.tsv", help="Hugging Face model name")
-    parser.add_argument("--data_path", type=str, default="/workspace/tda_uncertainty/data/cola/en_cola/texts/in_domain_train.tsv", help="Path to CoLA TSV file")
+    parser.add_argument("--model_name", type=str, default="en_cola/en-cola-finetuned", help="Hugging Face model name or local path")
+    parser.add_argument("--data_path", type=str, default="en_cola/texts/in_domain_train.tsv", help="Path to CoLA TSV file")
     parser.add_argument("--recalculate", action="store_true", help="Force recalculation even if file exists")
     parser.add_argument("--tag", type=str, default="")
     

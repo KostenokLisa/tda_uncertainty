@@ -11,11 +11,12 @@ import torch.nn as nn
 from torch.optim import Adam
 from sklearn.metrics import accuracy_score
 
-EN_COLA_DATA = "./en_cola"
-INDICES_PATH = "./checkpoints/best_feature_indices.json"
-TRAIN_NPZ_PATH = "./crossbarcodes/cross_barcodes_stats_train.npz"
-VAL_NPZ_PATH = "./crossbarcodes/cross_barcodes_stats_dev.npz"
-OUTPUT_CSV_PATH = "./checkpoints/sweep_performance_report.csv"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root
+EN_COLA_DATA = os.path.join(ROOT, "en_cola")
+INDICES_PATH = os.path.join(ROOT, "checkpoints", "best_feature_indices.json")
+TRAIN_NPZ_PATH = os.path.join(ROOT, "crossbarcodes", "cross_barcodes_stats_train.npz")
+VAL_NPZ_PATH = os.path.join(ROOT, "crossbarcodes", "cross_barcodes_stats_dev.npz")
+OUTPUT_CSV_PATH = os.path.join(ROOT, "checkpoints", "sweep_performance_report.csv")
 
 def set_seed(seed: int):
     random.seed(seed)
