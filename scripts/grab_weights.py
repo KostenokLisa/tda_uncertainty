@@ -3,12 +3,12 @@ import re
 import argparse
 import numpy as np
 from pathlib import Path
-from tqdm.notebook import tqdm
+from tqdm import tqdm
 import torch
-from transformers import BertTokenizer, BertModel
+from transformers import AutoTokenizer, BertModel
 
 def grab_attention_weights(model, tokenizer, sentences, MAX_LEN, device='cuda:0'):
-    inputs = tokenizer.batch_encode_plus(
+    inputs = tokenizer(
         [text_preprocessing(s) for s in sentences],
         return_tensors='pt',
         add_special_tokens=True,
@@ -44,7 +44,10 @@ def grab_weights_for_all(reviews,
         return adj_matrices
 
     model = BertModel.from_pretrained(model_name, output_attentions=True, attn_implementation="eager")
-    tokenizer = BertTokenizer.from_pretrained(model_name, do_lower_case=False)
+    # Use the tokenizer saved with the model (keeps its own do_lower_case), so the
+    # attention matches what the fine-tuned classifier actually saw.
+    tokenizer = AutoTokenizer.from_pretrained(model_name)
+    print(f"Tokenizer: {type(tokenizer).__name__}, do_lower_case={getattr(tokenizer, 'do_lower_case', None)}")
     
     device = 'cuda:0' if torch.cuda.is_available() else 'cpu'
     model.to(device)

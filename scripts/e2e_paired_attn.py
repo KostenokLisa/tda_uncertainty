@@ -124,9 +124,9 @@ def run_single_experiment(indices_path, lr, num_epochs, scaling_factor, batch_si
     val_base = load_feature_dataset(val_tensors, indices_path)
     
     if train_cross_matrix is not None and val_cross_matrix is not None and extra_feat_idx is not None:
-        i_idx, j_idx = extra_feat_idx
-        train_extra = train_cross_matrix[:, i_idx, j_idx].reshape(-1, 1)
-        val_extra = val_cross_matrix[:, i_idx, j_idx].reshape(-1, 1)
+        k_idx, j_idx = extra_feat_idx
+        train_extra = train_cross_matrix[:, k_idx, j_idx].reshape(-1, 1)
+        val_extra = val_cross_matrix[:, k_idx, j_idx].reshape(-1, 1)
         
         train_features = np.hstack([train_base, train_extra])
         val_features = np.hstack([val_base, val_extra])
@@ -185,34 +185,52 @@ if __name__ == "__main__":
     parser.add_argument("--val_batch_size", type=int, default=4, help="Validation/Inference batch size")
     args = parser.parse_args()
     
-    # 1. Load precomputed train and val cross-barcodes stats from separate .npz files
-    print(f"Loading train cross-barcode statistics from {args.train_npz}...")
-    if not os.path.exists(args.train_npz):
-        raise FileNotFoundError(f"Could not find train npz file at {args.train_npz}.")
-    train_cross_matrix = np.load(args.train_npz)['stats']
-    print(f"Loaded train cross_barcodes_stats shape: {train_cross_matrix.shape}")
-    
-    print(f"Loading val cross-barcode statistics from {args.val_npz}...")
-    if not os.path.exists(args.val_npz):
-        raise FileNotFoundError(f"Could not find val npz file at {args.val_npz}.")
-    val_cross_matrix = np.load(args.val_npz)['stats'].swapaxes(1, 2)
-    print(f"Loaded val cross_barcodes_stats shape: {val_cross_matrix.shape}")
-    
+    # 1. Load precomputed train and val cross-barcode stats (same layout for both splits):
+    #    stats[i, k, j] = RTD(l{fixed_layer}-h{layer_heads[j]}, l{head_layers[k]}-h{fixed_head})
+    def load_cross(path, name):
+        print(f"Loading {name} cross-barcode statistics from {path}...")
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"Could not find {name} npz file at {path}.")
+        data = np.load(path)
+        print(f"Loaded {name} cross_barcodes_stats shape: {data['stats'].shape}")
+        return data
+
+    train_npz = load_cross(args.train_npz, "train")
+    val_npz = load_cross(args.val_npz, "val")
+    # Index metadata (older npz files lack it: fall back to the get_crossbarcodes.sh defaults)
+    meta = {k: train_npz[k] for k in ("head_layers", "layer_heads", "fixed_layer", "fixed_head") if k in train_npz.files}
+    head_layers = [int(x) for x in meta.get("head_layers", [1, 3, 5, 7, 9])]
+    layer_heads = [int(x) for x in meta.get("layer_heads", [0, 2, 4, 6, 8, 10])]
+    fixed_layer = int(meta.get("fixed_layer", 11))
+    fixed_head = int(meta.get("fixed_head", 11))
+    expected = (len(head_layers), len(layer_heads))
+
+    def to_expected_layout(data, name):
+        stats = data["stats"]
+        if stats.shape[1:] == expected:
+            return stats
+        if "head_layers" not in data.files and stats.shape[1:] == expected[::-1]:
+            # Legacy file (no metadata) stored as (N, layer_heads, head_layers): transpose
+            print(f"[warn] {name}: legacy layout {stats.shape}, transposing to (N, {expected[0]}, {expected[1]})")
+            return stats.swapaxes(1, 2)
+        raise ValueError(f"{name} cross stats shape {stats.shape} does not match expected (N, {expected[0]}, {expected[1]}); "
+                         "regenerate with scripts/rtd_approximation.py.")
+
+    train_cross_matrix = to_expected_layout(train_npz, "train")
+    val_cross_matrix = to_expected_layout(val_npz, "val")
+    n_k, n_j = expected
+
     # 2. Run Baseline and Exhaustive Sweep with seed 120
     seed = 120
     print(f"Running baseline experiment with precomputed indices only (Seed: {seed})...")
     baseline_score = run_single_experiment(args.indices, args.lr, args.epochs, args.scaling, args.batch_size, args.val_batch_size, seed)
     print(f"Baseline Val AUC Diff: {baseline_score:.4f}")
-    
-    n_layers, n_heads = train_cross_matrix.shape[2], train_cross_matrix.shape[1]
-    print(f"Starting sweep across {n_layers} layers * {n_heads} heads ({n_layers * n_heads} total experiments)...")
 
-    heads = [1, 3, 5, 7, 9]
-    layers = [0, 2, 4, 6, 8, 10]
-    
+    print(f"Starting sweep across {n_k} x {n_j} attention pairs ({n_k * n_j} total experiments)...")
+
     results = []
-    for i in range(n_layers):
-        for j in range(n_heads):
+    for k in range(n_k):
+        for j in range(n_j):
             score = run_single_experiment(
                 indices_path=args.indices,
                 lr=args.lr,
@@ -223,22 +241,24 @@ if __name__ == "__main__":
                 seed=seed,
                 train_cross_matrix=train_cross_matrix,
                 val_cross_matrix=val_cross_matrix,
-                extra_feat_idx=(i, j)
+                extra_feat_idx=(k, j)
             )
             diff_from_baseline = score - baseline_score
+            head1 = f"l{fixed_layer}-h{layer_heads[j]}"
+            head2 = f"l{head_layers[k]}-h{fixed_head}"
             results.append({
-                "head1": f"l{layers[i]}-h11",
-                "head2": f"l11-h{heads[j]}",
+                "head1": head1,
+                "head2": head2,
                 "val_auc_diff": score,
                 "delta_from_baseline": diff_from_baseline
             })
-            print(f"Layer {i}, Head {j} | Val AUC Diff: {score:.4f} (Delta: {diff_from_baseline:+.4f})")
-            
+            print(f"{head1} x {head2} | Val AUC Diff: {score:.4f} (Delta: {diff_from_baseline:+.4f})")
+
     results = sorted(results, key=lambda x: x["val_auc_diff"], reverse=True)
     
     os.makedirs(os.path.dirname(OUTPUT_CSV_PATH), exist_ok=True)
     with open(OUTPUT_CSV_PATH, mode="w", newline="") as csv_file:
-        fieldnames = ["layer", "head", "val_auc_diff", "delta_from_baseline"]
+        fieldnames = ["head1", "head2", "val_auc_diff", "delta_from_baseline"]
         writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
         writer.writeheader()
         for row in results:
