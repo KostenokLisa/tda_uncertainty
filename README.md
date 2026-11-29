@@ -41,9 +41,13 @@ A strong uncertainty estimator should allow the model to reject uncertain predic
 
 ## Experimental Results
 
+Metric: area under the accuracy–rejection curve minus the accuracy without rejection (higher is better), on the En-CoLA dev set.
+
+### Single Attention
+
 | Method | Model | Score |
 |---|---|---|
-| Single Attention | Score predictor | 0.0086 ± 0.0004 |
+| Single Attention | Score predictor | 0.086 ± 0.004 |
 
 Reproduce: `scripts/e2e_single_attn.py`
 
@@ -51,6 +55,9 @@ Reproduce: `scripts/e2e_single_attn.py`
 
 | Method | Model | Score |
 |---|---|---|
-| Paired Attention | Metric | in progress |
+| Paired Attention | Score predictor + 1 RTD feature | in progress |
 
-Reproduce: `scripts/get_crossbarcodes.sh`, then `scripts/e2e_paired_attn.py`
+Single-seed sweep over 30 head pairs (layer 11 heads 0, 2, …, 10 × head 11 at layers 1, 3, …, 9), one cross-barcode (RTD) feature added to the single-attention features: no pair beats the baseline (0.0863); deltas range from −0.0006 to −0.0067, within seed noise.
+
+Reproduce: `scripts/get_crossbarcodes.sh` (attention extraction + `scripts/rtd_approximation.py`), then `scripts/e2e_paired_attn.py`.
+Check feature scales with `scripts/feature_scale.py`.
