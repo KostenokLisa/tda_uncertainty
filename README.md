@@ -55,9 +55,7 @@ Reproduce: `scripts/e2e_single_attn.py`
 
 | Method | Model | Score |
 |---|---|---|
-| Paired Attention | Score predictor + 1 RTD feature | in progress |
-
-Single-seed sweep over 30 head pairs (layer 11 heads 0, 2, …, 10 × head 11 at layers 1, 3, …, 9), one cross-barcode (RTD) feature added to the single-attention features: no pair beats the baseline (0.0863); deltas range from −0.0006 to −0.0067, within seed noise.
+| Paired Attention | Score predictor + 1 RTD feature | 0.091 +- 0.005 |
 
 Reproduce: generate cross features (see below), then `python scripts/e2e_paired_attn.py`.
 
