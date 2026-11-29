@@ -1,17 +1,40 @@
+"""Paired-attention score predictor: single-attention features + selected cross (RTD) features.
+
+Trains the score predictor on the base single-attention features plus a fixed set of RTD
+head-pair features (default: the top pairs of the layer-11 odd x even sweep), over several
+seeds and with longer training. The dev metric is logged every --eval_every epochs.
+
+Configurations (each over all --seeds):
+    base              single-attention features only
+    paired            base + selected RTD pairs
+    paired_shuffled   base + selected RTD pairs permuted across samples (null control:
+                      same input size, no information; a real gain must beat it)
+
+Selected RTD columns are standardised with train statistics (--standardize).
+
+Note: the default pairs were picked on the dev set by the single-feature sweep, so dev
+numbers for "paired" are optimistic; confirm on held-out data.
+
+Outputs (checkpoints/):
+    paired_attn_results.csv   config, seed, epoch, dev metric
+    paired_attn_summary.json  mean ± std per config and epoch
+
+Usage:
+    python scripts/e2e_paired_attn.py
+    python scripts/e2e_paired_attn.py --epochs 300 --eval_every 50 --pairs l11-h1_x_l11-h4 l11-h5_x_l11-h4
+"""
 import os
+import sys
 import json
-import logging
-import argparse
 import random
-import csv
-import pandas as pd
+import argparse
+
 import numpy as np
+import pandas as pd
 import torch
 import torch.nn as nn
 from torch.optim import Adam
-from sklearn.metrics import accuracy_score
 
-import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from cross_utils import load_cross
 
@@ -20,7 +43,17 @@ EN_COLA_DATA = os.path.join(ROOT, "en_cola")
 INDICES_PATH = os.path.join(ROOT, "checkpoints", "best_feature_indices.json")
 TRAIN_NPZ_PATH = os.path.join(ROOT, "crossbarcodes", "cross_barcodes_stats_train.npz")
 VAL_NPZ_PATH = os.path.join(ROOT, "crossbarcodes", "cross_barcodes_stats_dev.npz")
-OUTPUT_CSV_PATH = os.path.join(ROOT, "checkpoints", "sweep_performance_report.csv")
+OUT_DIR = os.path.join(ROOT, "checkpoints")
+
+# Top pairs of the layer-11 odd x even single-feature sweep (seed 120, delta > +0.0015)
+DEFAULT_PAIRS = [
+    "l11-h1_x_l11-h4",
+    "l11-h5_x_l11-h4",
+    "l11-h7_x_l11-h4",
+    "l11-h9_x_l11-h4",
+    "l11-h5_x_l11-h10",
+]
+
 
 def set_seed(seed: int):
     random.seed(seed)
@@ -32,70 +65,34 @@ def set_seed(seed: int):
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
-# --- 1. Load Data & Tensors ---
-train_df = pd.read_csv(os.path.join(EN_COLA_DATA, "texts", "in_domain_train.tsv"), sep='\t', names=['sentence_source', 'label', 'label_notes', 'sentence'])
-val_df = pd.read_csv(os.path.join(EN_COLA_DATA, "texts", "in_domain_dev.tsv"), sep='\t', names=['sentence_source', 'label', 'label_notes', 'sentence'])
 
-train_labels = train_df["label"].values
-val_labels = val_df["label"].values
-N_train = len(train_labels)
-N_val = len(val_labels)
+# --- Data ---
+def load_base_tensors(data_dir, split):
+    ripser = np.swapaxes(np.load(os.path.join(data_dir, f"{split}_ripser.npy")), 2, 3)
+    graph = np.mean(np.load(os.path.join(data_dir, f"{split}_s_w_e_v_c_b0b1_m_k_lists_array_6.npy")), axis=4)
+    template = np.load(os.path.join(data_dir, f"{split}_template.npy"))
+    return {'ripser': ripser, 'graph': graph, 'template': template}
 
-target_distribution = np.zeros((N_train, 2))
-for i in range(N_train):
-    target_distribution[i, train_labels[i]] = 1.0
-
-softmax_output_df = pd.read_csv(os.path.join(EN_COLA_DATA, "softmax_output.csv"), sep=",")
-softmax_output = np.stack((softmax_output_df["label_0"].values, softmax_output_df["label_1"].values), axis=1)
-
-val_predictions_df = pd.read_csv(os.path.join(EN_COLA_DATA, "val_predictions.csv"), sep=",")
-val_predicted_labels = val_predictions_df["predicted_labels"].values
-
-# Load feature tensors
-train_features_ripser = np.load(os.path.join(EN_COLA_DATA, "train_ripser.npy"))
-train_features_ripser = np.swapaxes(train_features_ripser, 2, 3)
-val_features_ripser = np.load(os.path.join(EN_COLA_DATA, "dev_ripser.npy"))
-val_features_ripser = np.swapaxes(val_features_ripser, 2, 3)
-
-train_features_graph = np.load(os.path.join(EN_COLA_DATA, "train_s_w_e_v_c_b0b1_m_k_lists_array_6.npy"))
-train_features_graph = np.mean(train_features_graph, axis=4)
-val_features_graph = np.load(os.path.join(EN_COLA_DATA, "dev_s_w_e_v_c_b0b1_m_k_lists_array_6.npy"))
-val_features_graph = np.mean(val_features_graph, axis=4)
-
-train_features_template = np.load(os.path.join(EN_COLA_DATA, "train_template.npy"))
-val_features_template = np.load(os.path.join(EN_COLA_DATA,"dev_template.npy"))
-
-train_tensors = {
-    'ripser': train_features_ripser,
-    'graph': train_features_graph,
-    'template': train_features_template
-}
-
-val_tensors = {
-    'ripser': val_features_ripser,
-    'graph': val_features_graph,
-    'template': val_features_template
-}
 
 def load_feature_dataset(tensor_dict, indices_file):
     if not os.path.exists(indices_file):
         raise FileNotFoundError(f"Indices file not found at {indices_file}.")
-        
     with open(indices_file, "r") as f:
         precomputed_indices = json.load(f)
-        
-    all_extracted_features = []
+    cols = []
     for name, tensor in tensor_dict.items():
-        if name not in precomputed_indices:
-            continue
-        type_indices = precomputed_indices[name]
-        for layer_idx, head_idx, feat_idx in type_indices:
-            feature_slice = tensor[layer_idx, head_idx, feat_idx].flatten().reshape(1, -1)
-            all_extracted_features.append(feature_slice)
-            
-    return np.vstack(all_extracted_features).T
+        for layer_idx, head_idx, feat_idx in precomputed_indices.get(name, []):
+            cols.append(tensor[layer_idx, head_idx, feat_idx].reshape(-1))
+    return np.stack(cols, axis=1)
 
-# --- 2. Network Architecture & Sweep ---
+
+def standardize(train, other):
+    mu, sd = train.mean(axis=0), train.std(axis=0)
+    sd[sd == 0] = 1.0
+    return (train - mu) / sd, (other - mu) / sd
+
+
+# --- Model ---
 class ConfidenceLoss(nn.Module):
     def __init__(self, scaling_factor=0.01):
         super().__init__()
@@ -106,6 +103,7 @@ class ConfidenceLoss(nn.Module):
         L_t = -torch.sum(torch.log(p_biased + 1e-8) * y_batch)
         L_c = -torch.sum(torch.log(c_batch + 1e-8))
         return L_t + self.scaling_factor * L_c
+
 
 class ScorePredictor(nn.Module):
     def __init__(self, feature_dim):
@@ -120,123 +118,142 @@ class ScorePredictor(nn.Module):
         x = self.act2(self.lin2(x))
         return x
 
-def run_single_experiment(indices_path, lr, num_epochs, scaling_factor, batch_size, val_batch_size, seed, train_cross_matrix=None, val_cross_matrix=None, extra_feat_idx=None):
+
+def rejection_metric(scores, true_labels, pred_labels, step):
+    """Area under the accuracy-rejection curve minus accuracy at 0% rejection."""
+    n = len(scores)
+    correct = (true_labels == pred_labels).astype(np.float64)
+    order = np.argsort(scores)[::-1]
+    r_acc = [correct.mean()]
+    for i in range(step, n, step):
+        r_acc.append(correct[order[:n - i]].mean())
+    trapz = getattr(np, "trapezoid", None) or np.trapz
+    return float(trapz(r_acc, dx=step / n) - r_acc[0])
+
+
+def train_and_eval(X_tr, softmax_tr, target_tr, X_val, val_labels, val_pred, args, seed, device):
+    """Same training as e2e_single_attn.py; returns {epoch: dev metric} at every eval point."""
     set_seed(seed)
-    device = "cuda:0" if torch.cuda.is_available() else "cpu"
-    
-    train_base = load_feature_dataset(train_tensors, indices_path)
-    val_base = load_feature_dataset(val_tensors, indices_path)
-    
-    if train_cross_matrix is not None and val_cross_matrix is not None and extra_feat_idx is not None:
-        train_extra = train_cross_matrix[:, extra_feat_idx].reshape(-1, 1)
-        val_extra = val_cross_matrix[:, extra_feat_idx].reshape(-1, 1)
-        
-        train_features = np.hstack([train_base, train_extra])
-        val_features = np.hstack([val_base, val_extra])
-    else:
-        train_features = train_base
-        val_features = val_base
-    
-    feature_dim = train_features.shape[1]
-    model = ScorePredictor(feature_dim=feature_dim).to(device)
-    optimizer = Adam(model.parameters(), lr=lr)
-    loss_fn = ConfidenceLoss(scaling_factor=scaling_factor)
-    
-    model.train()
-    for epoch in range(num_epochs):
-        for i in range(0, N_train, batch_size):
+    model = ScorePredictor(X_tr.shape[1]).to(device)
+    optimizer = Adam(model.parameters(), lr=args.lr)
+    loss_fn = ConfidenceLoss(scaling_factor=args.scaling)
+    X = torch.tensor(X_tr, dtype=torch.float32, device=device)
+    P = torch.tensor(softmax_tr, dtype=torch.float32, device=device)
+    Y = torch.tensor(target_tr, dtype=torch.float32, device=device)
+    Xv = torch.tensor(X_val, dtype=torch.float32, device=device)
+    bs = args.batch_size
+
+    results = {}
+    for epoch in range(1, args.epochs + 1):
+        model.train()
+        for i in range(0, len(X), bs):
             optimizer.zero_grad()
-            p_batch = torch.tensor(softmax_output[i:i+batch_size], dtype=torch.float32).to(device)
-            y_batch = torch.tensor(target_distribution[i:i+batch_size], dtype=torch.float32).to(device)
-            feat_batch = torch.tensor(train_features[i:i+batch_size], dtype=torch.float32).to(device)
-            c_batch = model(feat_batch)
-            
-            loss = loss_fn(p_batch, y_batch, c_batch)
+            loss = loss_fn(P[i:i + bs], Y[i:i + bs], model(X[i:i + bs]))
             loss.backward()
             optimizer.step()
-            
-    model.eval()
-    scores = np.zeros(N_val)
-    with torch.no_grad():
-        for i in range(0, N_val, val_batch_size):
-            feat_batch = torch.tensor(val_features[i:i+val_batch_size], dtype=torch.float32).to(device)
-            c_batch = model(feat_batch)
-            scores[i:i+val_batch_size] = c_batch.flatten().detach().cpu().numpy()
-            
-    r_accuracy = [accuracy_score(val_labels, val_predicted_labels)]
-    idx = np.argsort(scores)[::-1]
-    
-    for i in range(val_batch_size, N_val, val_batch_size):
-        curr_idx = idx[:(N_val - i)]
-        if len(curr_idx) == 0:
-            break
-        r_accuracy.append(accuracy_score(val_predicted_labels[curr_idx], val_labels[curr_idx]))
-        
-    s0 = r_accuracy[0]
-    val_auc_diff = np.trapz(r_accuracy, dx=val_batch_size / N_val) - s0
-    return val_auc_diff
+        if epoch % args.eval_every == 0 or epoch == args.epochs:
+            model.eval()
+            with torch.no_grad():
+                scores = model(Xv).flatten().cpu().numpy()
+            results[epoch] = rejection_metric(scores, val_labels, val_pred, args.val_batch_size)
+    return results
+
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--data_dir", type=str, default=EN_COLA_DATA)
     parser.add_argument("--indices", type=str, default=INDICES_PATH, help="Path to precomputed feature indices JSON")
-    parser.add_argument("--train_npz", type=str, default=TRAIN_NPZ_PATH, help="Path to train cross_barcodes_stats npz file")
-    parser.add_argument("--val_npz", type=str, default=VAL_NPZ_PATH, help="Path to val cross_barcodes_stats npz file")
+    parser.add_argument("--train_npz", type=str, default=TRAIN_NPZ_PATH, help="Train cross_barcodes_stats npz file")
+    parser.add_argument("--val_npz", type=str, default=VAL_NPZ_PATH, help="Val cross_barcodes_stats npz file")
+    parser.add_argument("--pairs", type=str, nargs="+", default=DEFAULT_PAIRS, help="RTD head pairs to add")
+    parser.add_argument("--seeds", type=int, nargs="+", default=[120, 121, 122, 123, 124])
     parser.add_argument("--lr", type=float, default=1e-3, help="Learning rate")
-    parser.add_argument("--epochs", type=int, default=50, help="Number of training epochs")
+    parser.add_argument("--epochs", type=int, default=200, help="Number of training epochs")
+    parser.add_argument("--eval_every", type=int, default=25, help="Evaluate on dev every N epochs")
     parser.add_argument("--scaling", type=float, default=0.01, help="Confidence loss scaling factor")
     parser.add_argument("--batch_size", type=int, default=32, help="Training batch size")
-    parser.add_argument("--val_batch_size", type=int, default=4, help="Validation/Inference batch size")
+    parser.add_argument("--val_batch_size", type=int, default=4, help="Rejection-curve step")
+    parser.add_argument("--standardize", choices=["cross", "all", "none"], default="cross",
+                        help="Standardise the RTD columns only (default), all features, or nothing")
+    parser.add_argument("--no_control", action="store_true", help="Skip the shuffled-pairs control")
+    parser.add_argument("--out_dir", type=str, default=OUT_DIR)
     args = parser.parse_args()
-    
-    # 1. Load precomputed train and val cross-barcode stats: (N, n_pairs) + pair names "lX-hY_x_lZ-hW"
-    print(f"Loading cross-barcode statistics from {args.train_npz} and {args.val_npz}...")
-    train_cross_matrix, pair_names = load_cross(args.train_npz)
-    val_cross_matrix, val_pair_names = load_cross(args.val_npz)
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+
+    # --- 1. Labels, BERT outputs, base features
+    names = ['sentence_source', 'label', 'label_notes', 'sentence']
+    train_labels = pd.read_csv(os.path.join(args.data_dir, "texts", "in_domain_train.tsv"), sep='\t', names=names)["label"].values
+    val_labels = pd.read_csv(os.path.join(args.data_dir, "texts", "in_domain_dev.tsv"), sep='\t', names=names)["label"].values
+    target_train = np.eye(2)[train_labels]
+    sm = pd.read_csv(os.path.join(args.data_dir, "softmax_output.csv"), sep=",")
+    softmax_train = np.stack((sm["label_0"].values, sm["label_1"].values), axis=1)
+    val_pred = pd.read_csv(os.path.join(args.data_dir, "val_predictions.csv"), sep=",")["predicted_labels"].values
+
+    base_tr = load_feature_dataset(load_base_tensors(args.data_dir, "train"), args.indices)
+    base_val = load_feature_dataset(load_base_tensors(args.data_dir, "dev"), args.indices)
+
+    # --- 2. Selected RTD pairs
+    cross_tr, pair_names = load_cross(args.train_npz)
+    cross_val, val_pair_names = load_cross(args.val_npz)
     if pair_names != val_pair_names:
         raise ValueError("Train and val cross-barcode files cover different head pairs; regenerate both.")
-    print(f"Loaded cross stats: train {train_cross_matrix.shape}, val {val_cross_matrix.shape}")
+    missing = [p for p in args.pairs if p not in pair_names]
+    if missing:
+        raise ValueError(f"Pairs not in {args.train_npz}: {missing}\nAvailable: {pair_names}")
+    cols = [pair_names.index(p) for p in args.pairs]
+    sel_tr, sel_val = cross_tr[:, cols], cross_val[:, cols]
 
-    # 2. Run Baseline and Exhaustive Sweep with seed 120
-    seed = 120
-    print(f"Running baseline experiment with precomputed indices only (Seed: {seed})...")
-    baseline_score = run_single_experiment(args.indices, args.lr, args.epochs, args.scaling, args.batch_size, args.val_batch_size, seed)
-    print(f"Baseline Val AUC Diff: {baseline_score:.4f}")
+    rng = np.random.default_rng(0)
+    shuf_tr = np.stack([rng.permutation(sel_tr[:, c]) for c in range(sel_tr.shape[1])], axis=1)
+    shuf_val = np.stack([rng.permutation(sel_val[:, c]) for c in range(sel_val.shape[1])], axis=1)
 
-    print(f"Starting sweep across {len(pair_names)} attention pairs...")
+    def assemble(extra_tr, extra_val):
+        b_tr, b_val = base_tr, base_val
+        if args.standardize == "all":
+            b_tr, b_val = standardize(base_tr, base_val)
+        if extra_tr is None:
+            return b_tr, b_val
+        if args.standardize != "none":
+            extra_tr, extra_val = standardize(extra_tr, extra_val)
+        return np.hstack([b_tr, extra_tr]), np.hstack([b_val, extra_val])
 
-    results = []
-    for p_idx, pair in enumerate(pair_names):
-        score = run_single_experiment(
-            indices_path=args.indices,
-            lr=args.lr,
-            num_epochs=args.epochs,
-            scaling_factor=args.scaling,
-            batch_size=args.batch_size,
-            val_batch_size=args.val_batch_size,
-            seed=seed,
-            train_cross_matrix=train_cross_matrix,
-            val_cross_matrix=val_cross_matrix,
-            extra_feat_idx=p_idx
-        )
-        diff_from_baseline = score - baseline_score
-        head1, head2 = pair.split("_x_")
-        results.append({
-            "head1": head1,
-            "head2": head2,
-            "val_auc_diff": score,
-            "delta_from_baseline": diff_from_baseline
-        })
-        print(f"{head1} x {head2} | Val AUC Diff: {score:.4f} (Delta: {diff_from_baseline:+.4f})")
+    configs = {"base": assemble(None, None), "paired": assemble(sel_tr, sel_val)}
+    if not args.no_control:
+        configs["paired_shuffled"] = assemble(shuf_tr, shuf_val)
 
-    results = sorted(results, key=lambda x: x["val_auc_diff"], reverse=True)
-    
-    os.makedirs(os.path.dirname(OUTPUT_CSV_PATH), exist_ok=True)
-    with open(OUTPUT_CSV_PATH, mode="w", newline="") as csv_file:
-        fieldnames = ["head1", "head2", "val_auc_diff", "delta_from_baseline"]
-        writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
-        writer.writeheader()
-        for row in results:
-            writer.writerow(row)
-            
-    print("==========================================")
-    print(f"Sweep complete! Sorted report successfully exported to {OUTPUT_CSV_PATH}")
+    print(f"Base features: {base_tr.shape[1]} | RTD pairs: {args.pairs}")
+    print(f"Seeds: {args.seeds} | epochs: {args.epochs} (eval every {args.eval_every}) | standardize: {args.standardize}")
+
+    # --- 3. Train / evaluate
+    rows = []
+    for name, (X_tr, X_val) in configs.items():
+        for seed in args.seeds:
+            res = train_and_eval(X_tr, softmax_train, target_train, X_val, val_labels, val_pred, args, seed, device)
+            for epoch, m in res.items():
+                rows.append({"config": name, "seed": seed, "epoch": epoch, "dev_metric": m})
+            print(f"{name:<16} seed {seed} | " + " ".join(f"e{e}:{m:.4f}" for e, m in res.items()))
+
+    # --- 4. Summary
+    df = pd.DataFrame(rows)
+    summary = df.groupby(["config", "epoch"])["dev_metric"].agg(["mean", "std"]).reset_index()
+    table = summary.pivot(index="epoch", columns="config", values="mean")
+    std_table = summary.pivot(index="epoch", columns="config", values="std")
+    print("\n=== Dev metric, mean ± std over seeds ===")
+    for epoch in table.index:
+        print(f"epoch {epoch:>4} | " + " | ".join(
+            f"{c} {table.loc[epoch, c]:.4f}±{std_table.loc[epoch, c]:.4f}" for c in table.columns))
+    if "paired_shuffled" in table.columns:
+        gain = table["paired"] - table["paired_shuffled"]
+        print("\nPaired gain over shuffled control: " + " ".join(f"e{e}:{g:+.4f}" for e, g in gain.items()))
+    print("Picking the best epoch on dev is optimistic; compare configs at the same epoch.")
+
+    os.makedirs(args.out_dir, exist_ok=True)
+    csv_path = os.path.join(args.out_dir, "paired_attn_results.csv")
+    df.to_csv(csv_path, index=False)
+    with open(os.path.join(args.out_dir, "paired_attn_summary.json"), "w") as f:
+        json.dump({
+            "pairs": args.pairs, "seeds": args.seeds, "epochs": args.epochs, "standardize": args.standardize,
+            "summary": {c: {int(e): {"mean": float(table.loc[e, c]), "std": float(std_table.loc[e, c])}
+                            for e in table.index} for c in table.columns},
+        }, f, indent=2)
+    print(f"Saved {csv_path} and paired_attn_summary.json")
