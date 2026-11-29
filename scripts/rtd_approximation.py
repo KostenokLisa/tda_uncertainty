@@ -1,16 +1,19 @@
-"""Compute approximate cross-barcode (RTD) statistics between attention matrices.
+"""Compute approximate cross-barcode (RTD) statistics between two sets of attention heads.
 
-Inputs (produced by scripts/get_crossbarcodes.sh -> grab_weights.py):
-    <data_dir>/{split}_attn_layers_{fixed_layer}_heads_{layer_heads}.npy  (layer fixed, heads vary)
-    <data_dir>/{split}_attn_layers_{head_layers}_heads_{fixed_head}.npy   (head fixed, layers vary)
+Every head in set A is paired with every head in set B. Each set is one attention file
+produced by grab_weights.py (see scripts/get_crossbarcodes.sh):
+    <data_dir>/{split}_attn_layers_{layers_a}_heads_{heads_a}.npy   (N, len(layers_a), len(heads_a), L, L)
+    <data_dir>/{split}_attn_layers_{layers_b}_heads_{heads_b}.npy
 Output:
-    <data_dir>/cross_barcodes_stats_{split}.npz
-        stats       (N, len(head_layers), len(layer_heads));
-                    stats[i, k, j] = RTD(l{fixed_layer}-h{layer_heads[j]}, l{head_layers[k]}-h{fixed_head})
-        head_layers, layer_heads, fixed_layer, fixed_head  (index metadata)
+    <data_dir>/cross_barcodes_stats_{split}.npz   (or --out_name)
+        stats    (N, nA, nB); stats[i, a, b] = RTD(names_a[a], names_b[b])
+        names_a, names_b   head labels such as "l11-h1"
 
 Each attention matrix is cropped to the sentence's real tokens (padding removed) and
 converted to a distance matrix d = 1 - max(A, A^T) before RTD.
+
+Default: last layer, odd heads x even heads (l11 h1,3,5,7,9,11 x l11 h0,2,4,6,8,10).
+Previous grid: --layers_a 11 --heads_a 0 2 4 6 8 10 --layers_b 1 3 5 7 9 --heads_b 11
 
 Usage: python scripts/rtd_approximation.py --split train|dev
 """
@@ -82,34 +85,37 @@ def to_distance(attn, n, crop=True, similarity=False):
     return torch.from_numpy(np.ascontiguousarray(a))
 
 
+def flat_heads(sample):
+    """(n_layers, n_heads, L, L) -> list of (L, L) matrices, layers outer, heads inner."""
+    return [sample[l, h] for l in range(sample.shape[0]) for h in range(sample.shape[1])]
+
+
 def process_single_sample(args):
-    i, layer_sample, head_sample, crop, similarity = args
+    i, sample_a, sample_b, crop, similarity = args
     rtd_approx = RTD_simplified_summ_only()
-    # layer_sample: (1, N_heads, L, L); head_sample: (N_layers, 1, L, L)
-    n_layers = head_sample.shape[0]
-    n_heads = layer_sample.shape[1]
-    n = sentence_length(layer_sample[0, 0])
-    stats = np.zeros((n_layers, n_heads))
+    mats_a, mats_b = flat_heads(sample_a), flat_heads(sample_b)
+    stats = np.zeros((len(mats_a), len(mats_b)))
+    n = sentence_length(mats_a[0])
     if n < 2:
         return i, stats
     with torch.no_grad():
-        d1s = [to_distance(layer_sample[0, j], n, crop, similarity) for j in range(n_heads)]
-        for k in range(n_layers):
-            d2 = to_distance(head_sample[k, 0], n, crop, similarity)
-            for j in range(n_heads):
-                stats[k, j] = float(rtd_approx(d1s[j], d2))
+        d_a = [to_distance(m, n, crop, similarity) for m in mats_a]
+        d_b = [to_distance(m, n, crop, similarity) for m in mats_b]
+        for a, da in enumerate(d_a):
+            for b, db in enumerate(d_b):
+                stats[a, b] = float(rtd_approx(da, db))
     return i, stats
 
 
-def compute_rtd_parallel(attn_layer, attn_head, max_workers=None, crop=True, similarity=False):
-    n = attn_layer.shape[0]
-    n_layers = attn_head.shape[1]
-    n_heads = attn_layer.shape[2]
-    out = np.zeros((n, n_layers, n_heads))
+def compute_rtd_parallel(attn_a, attn_b, max_workers=None, crop=True, similarity=False):
+    n = attn_a.shape[0]
+    n_a = attn_a.shape[1] * attn_a.shape[2]
+    n_b = attn_b.shape[1] * attn_b.shape[2]
+    out = np.zeros((n, n_a, n_b))
     max_workers = max_workers or max(1, (os.cpu_count() or 2) - 1)
-    print(f"Using {max_workers} workers for {n} samples; result shape ({n}, {n_layers}, {n_heads})")
+    print(f"Using {max_workers} workers for {n} samples; result shape ({n}, {n_a}, {n_b})")
 
-    tasks = [(i, attn_layer[i], attn_head[i], crop, similarity) for i in range(n)]
+    tasks = [(i, attn_a[i], attn_b[i], crop, similarity) for i in range(n)]
     with ProcessPoolExecutor(max_workers=max_workers) as ex:
         futures = [ex.submit(process_single_sample, t) for t in tasks]
         for f in tqdm(as_completed(futures), total=n, desc="Parallel RTD calculation"):
@@ -123,32 +129,34 @@ def main():
     p.add_argument("--split", choices=["train", "dev"], required=True, help="Dataset split to process")
     p.add_argument("--data_dir", default=DEFAULT_DATA_DIR, help="Directory with attention .npy files and output")
     p.add_argument("--workers", type=int, default=None, help="Number of CPU workers")
-    p.add_argument("--fixed_layer", type=int, default=11, help="Layer of the 'layer fixed, heads vary' file")
-    p.add_argument("--layer_heads", type=int, nargs="+", default=[0, 2, 4, 6, 8, 10], help="Heads in that file")
-    p.add_argument("--fixed_head", type=int, default=11, help="Head of the 'head fixed, layers vary' file")
-    p.add_argument("--head_layers", type=int, nargs="+", default=[1, 3, 5, 7, 9], help="Layers in that file")
+    p.add_argument("--layers_a", type=int, nargs="+", default=[11], help="Layers of head set A")
+    p.add_argument("--heads_a", type=int, nargs="+", default=[1, 3, 5, 7, 9, 11], help="Heads of head set A")
+    p.add_argument("--layers_b", type=int, nargs="+", default=[11], help="Layers of head set B")
+    p.add_argument("--heads_b", type=int, nargs="+", default=[0, 2, 4, 6, 8, 10], help="Heads of head set B")
+    p.add_argument("--out_name", default=None, help="Output file name (default cross_barcodes_stats_{split}.npz)")
     p.add_argument("--no_crop", action="store_true", help="Legacy: keep padding tokens")
     p.add_argument("--similarity", action="store_true", help="Legacy: use raw attention instead of 1 - max(A, A^T)")
     args = p.parse_args()
 
     j = lambda xs: "_".join(map(str, xs))
-    layer_path = os.path.join(args.data_dir, f"{args.split}_attn_layers_{args.fixed_layer}_heads_{j(args.layer_heads)}.npy")
-    head_path = os.path.join(args.data_dir, f"{args.split}_attn_layers_{j(args.head_layers)}_heads_{args.fixed_head}.npy")
-    attn_layer = np.load(layer_path, mmap_mode="r")
-    attn_head = np.load(head_path, mmap_mode="r")
-    assert attn_layer.shape[0] == attn_head.shape[0], "sample counts differ between attention files"
-    assert attn_layer.shape[2] == len(args.layer_heads) and attn_head.shape[1] == len(args.head_layers), \
-        f"attention shapes {attn_layer.shape}, {attn_head.shape} do not match --layer_heads/--head_layers"
+    path_a = os.path.join(args.data_dir, f"{args.split}_attn_layers_{j(args.layers_a)}_heads_{j(args.heads_a)}.npy")
+    path_b = os.path.join(args.data_dir, f"{args.split}_attn_layers_{j(args.layers_b)}_heads_{j(args.heads_b)}.npy")
+    attn_a = np.load(path_a, mmap_mode="r")
+    attn_b = np.load(path_b, mmap_mode="r")
+    for path, attn, layers, heads in ((path_a, attn_a, args.layers_a, args.heads_a), (path_b, attn_b, args.layers_b, args.heads_b)):
+        if attn.shape[1:3] != (len(layers), len(heads)):
+            raise ValueError(f"{path}: shape {attn.shape} does not match {len(layers)} layers x {len(heads)} heads")
+    if attn_a.shape[0] != attn_b.shape[0]:
+        raise ValueError("sample counts differ between attention files")
 
-    stats = compute_rtd_parallel(attn_layer, attn_head, args.workers,
-                                 crop=not args.no_crop, similarity=args.similarity)
+    names_a = [f"l{l}-h{h}" for l in args.layers_a for h in args.heads_a]
+    names_b = [f"l{l}-h{h}" for l in args.layers_b for h in args.heads_b]
+    print(f"A: {names_a}\nB: {names_b}")
 
-    out_path = os.path.join(args.data_dir, f"cross_barcodes_stats_{args.split}.npz")
-    np.savez_compressed(
-        out_path, stats=stats,
-        head_layers=np.array(args.head_layers), layer_heads=np.array(args.layer_heads),
-        fixed_layer=args.fixed_layer, fixed_head=args.fixed_head,
-    )
+    stats = compute_rtd_parallel(attn_a, attn_b, args.workers, crop=not args.no_crop, similarity=args.similarity)
+
+    out_path = os.path.join(args.data_dir, args.out_name or f"cross_barcodes_stats_{args.split}.npz")
+    np.savez_compressed(out_path, stats=stats, names_a=np.array(names_a), names_b=np.array(names_b))
     print(f"Saved {out_path} with stats shape {stats.shape}")
 
 

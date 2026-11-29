@@ -15,8 +15,13 @@ import os
 import json
 import argparse
 
+import sys
+
 import numpy as np
 import pandas as pd
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from cross_utils import load_cross
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EN_COLA_DATA = os.path.join(ROOT, "en_cola")
@@ -42,25 +47,8 @@ def base_features(tensors, indices):
 
 
 def cross_features(npz_path):
-    data = np.load(npz_path)
-    stats = data["stats"]
-    head_layers = [int(x) for x in data["head_layers"]] if "head_layers" in data.files else [1, 3, 5, 7, 9]
-    layer_heads = [int(x) for x in data["layer_heads"]] if "layer_heads" in data.files else [0, 2, 4, 6, 8, 10]
-    fixed_layer = int(data["fixed_layer"]) if "fixed_layer" in data.files else 11
-    fixed_head = int(data["fixed_head"]) if "fixed_head" in data.files else 11
-    expected = (len(head_layers), len(layer_heads))
-    if stats.shape[1:] != expected:
-        if "head_layers" not in data.files and stats.shape[1:] == expected[::-1]:
-            # Legacy file (no metadata) stored as (N, layer_heads, head_layers): transpose
-            print(f"[warn] {os.path.basename(npz_path)}: legacy layout {stats.shape}, transposing to (N, {expected[0]}, {expected[1]})")
-            stats = stats.swapaxes(1, 2)
-        else:
-            raise ValueError(f"{npz_path}: stats shape {stats.shape} does not match expected (N, {expected[0]}, {expected[1]})")
-    cols = {}
-    for k, layer in enumerate(head_layers):
-        for j, head in enumerate(layer_heads):
-            cols[f"rtd:l{fixed_layer}-h{head}_x_l{layer}-h{fixed_head}"] = stats[:, k, j]
-    return cols
+    flat, names = load_cross(npz_path)
+    return {f"rtd:{name}": flat[:, c] for c, name in enumerate(names)}
 
 
 def describe(values):
